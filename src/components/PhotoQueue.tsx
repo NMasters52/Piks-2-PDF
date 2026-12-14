@@ -4,17 +4,21 @@ import { PhotoCard } from './PhotoCard';
 type PhotoQueueProps = {
   photos: WalkPhoto[];
   onNoteChange: (photoId: string, note: string) => void;
+  onNoteBlur?: (photoId: string) => void;
   onRemove: (photoId: string) => void;
   disabled?: boolean;
   removingId?: string | null;
+  removingIds?: ReadonlySet<string>;
 };
 
 export function PhotoQueue({
   photos,
   onNoteChange,
+  onNoteBlur,
   onRemove,
   disabled,
   removingId,
+  removingIds,
 }: PhotoQueueProps) {
   if (photos.length === 0) {
     return (
@@ -35,9 +39,10 @@ export function PhotoQueue({
           photo={photo}
           displayNumber={photo.order + 1}
           onNoteChange={onNoteChange}
+          onNoteBlur={onNoteBlur}
           onRemove={onRemove}
           disabled={disabled}
-          removing={removingId === photo.id}
+          removing={removingIds ? removingIds.has(photo.id) : removingId === photo.id}
         />
       ))}
     </ul>

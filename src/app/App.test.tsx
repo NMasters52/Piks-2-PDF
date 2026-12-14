@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { deleteDB, openDB } from 'idb';
 import { createFakeWalkStore, resetFakeWalkStoreIds } from './fakeWalkStore';
 import { buildTestDeps, jpegFile, renderApp, DecodeError, PdfExportError } from './testUtils';
@@ -562,4 +562,216 @@ it('removes a recovered append from failed imports after retrying save', async (
     db.resetDbTestHooks();
     await db.resetDbConnectionForTests();
   }
+});
+
+describe('debounced note persistence and WebKit corruption regression (issue #3)', () => {
+  it('debounces rapid typing, shows Unsaved changes immediately, and flushes on blur or visibilitychange', async () => {
+    const store = createFakeWalkStore();
+    const updateSpy = vi.spyOn(store, 'updateNote');
+    const { user } = renderApp(buildTestDeps(store));
+    await waitForReady();
+
+    await user.upload(libraryInput(), [jpegFile('a.jpg'), jpegFile('b.jpg')]);
+    const notes = await screen.findAllByLabelText(/note \(optional\)/i);
+    expect(notes).toHaveLength(2);
+
+    // Rapid typing on photo 1 updates UI immediately and marks unsaved without writing per keystroke.
+    fireEvent.change(notes[0]!, { target: { value: 'P' } });
+    fireEvent.change(notes[0]!, { target: { value: 'Pa' } });
+    fireEvent.change(notes[0]!, { target: { value: 'Paint' } });
+    expect(notes[0]).toHaveValue('Paint');
+    expect(screen.getByText(/unsaved changes/i)).toBeInTheDocument();
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Blur flushes photo 1 immediately with only the latest text.
+    fireEvent.blur(notes[0]!);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy).toHaveBeenCalledWith(expect.any(String), 'Paint');
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/saved/i));
+
+    // Typing on photo 2 then hiding the document flushes immediately.
+    fireEvent.change(notes[1]!, { target: { value: 'Trim' } });
+    expect(screen.getByText(/unsaved changes/i)).toBeInTheDocument();
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(2));
+    expect(updateSpy).toHaveBeenLastCalledWith(expect.any(String), 'Trim');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+  });
+
+  it('flushes pending debounced notes when exporting immediately and cancels pending notes for deleted photos', async () => {
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:thumb-${Math.random()}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    const store = createFakeWalkStore();
+    const updateSpy = vi.spyOn(store, 'updateNote');
+    const snapshots: Array<{ notes: string[] }> = [];
+    const deps = buildTestDeps(store, {
+      renderPdf: async (snapshot) => {
+        snapshots.push({ notes: snapshot.photos.map((p) => p.note) });
+        return { bytes: new Uint8Array([1, 2, 3]), filename: 'walk.pdf' };
+      },
+    });
+    const { user } = renderApp(deps);
+    await waitForReady();
+
+    await user.upload(libraryInput(), [jpegFile('1.jpg'), jpegFile('2.jpg')]);
+    const notes = await screen.findAllByLabelText(/note \(optional\)/i);
+    const urlsBeforeDelete = createUrlSpy.mock.calls.length;
+
+    // Type a pending note on photo 1, then delete photo 1 before debounce fires.
+    fireEvent.change(notes[0]!, { target: { value: 'Doomed note' } });
+    const removeButtons = screen.getAllByRole('button', { name: /^remove photo$/i });
+    fireEvent.click(removeButtons[0]!);
+    await waitFor(() => expect(screen.getAllByLabelText(/note \(optional\)/i)).toHaveLength(1));
+
+    // Photo 2's thumbnail Blob reference was preserved (no extra createObjectURL call).
+    expect(createUrlSpy.mock.calls.length).toBe(urlsBeforeDelete);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Wait past the 400ms debounce window to confirm the deleted photo's timer never fires.
+    await new Promise((r) => setTimeout(r, 450));
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(store.getPhotos()).toHaveLength(1);
+
+    // Type on the remaining photo and export immediately before debounce fires.
+    const remainingNote = screen.getByLabelText(/note \(optional\)/i);
+    fireEvent.change(remainingNote, { target: { value: 'Immediate export note' } });
+    fireEvent.click(screen.getByRole('button', { name: /^export pdf$/i }));
+
+    await waitFor(() => expect(screen.getByText(/PDF ready/i)).toBeInTheDocument());
+    expect(snapshots.at(-1)?.notes).toEqual(['Immediate export note']);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(store.getPhotos()[0]?.note).toBe('Immediate export note');
+  });
+
+  it('handles the 6-photo delete/edit/delete/edit/export reproduction sequence with real IndexedDB WalkStore', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:repro-${Math.random()}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const db = await import('../lib/db');
+    await db.resetDbConnectionForTests();
+    await deleteDB('pik-2-pdf');
+
+    const store = db.createWalkStore({ lockManager: db.createMemoryLockManager() });
+    const exportedSnapshots: Array<{ notes: string[]; sizes: number[] }> = [];
+    const deps = buildTestDeps(store, {
+      normalize: async (file) => ({
+        blob: new Blob([new TextEncoder().encode(`jpeg:${file.name}`)], { type: 'image/jpeg' }),
+        mimeType: 'image/jpeg',
+        width: 100,
+        height: 100,
+      }),
+      renderPdf: async (snapshot) => {
+        exportedSnapshots.push({
+          notes: snapshot.photos.map((p) => p.note),
+          sizes: snapshot.photos.map((p) => p.jpegBytes.byteLength),
+        });
+        return { bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]), filename: 'repro.pdf' };
+      },
+    });
+    const { user } = renderApp(deps);
+    try {
+      await waitForReady();
+      const files = Array.from({ length: 6 }, (_, i) => jpegFile(`shot-${i + 1}.jpg`));
+      await user.upload(libraryInput(), files);
+      await screen.findByText('6 of 50 photos');
+
+      // Delete Photo 1
+      await user.click(screen.getAllByRole('button', { name: /^remove photo$/i })[0]!);
+      await screen.findByText('5 of 50 photos');
+
+      // Enter note on new Photo 1
+      const firstNote = screen.getAllByLabelText(/note \(optional\)/i)[0]!;
+      await user.type(firstNote, 'Paint TU');
+
+      // Delete Photo 2
+      await user.click(screen.getAllByRole('button', { name: /^remove photo$/i })[1]!);
+      await screen.findByText('4 of 50 photos');
+
+      // Edit Photo 1's note again and immediately export
+      await user.type(screen.getAllByLabelText(/note \(optional\)/i)[0]!, '!');
+      await user.click(screen.getByRole('button', { name: /^export pdf$/i }));
+
+      await waitFor(() => expect(screen.getByText(/PDF ready/i)).toBeInTheDocument());
+      expect(screen.queryByText(/save failed/i)).not.toBeInTheDocument();
+      expect(exportedSnapshots).toHaveLength(1);
+      expect(exportedSnapshots[0]!.notes).toEqual(['Paint TU!', '', '', '']);
+      expect(exportedSnapshots[0]!.sizes.every((s) => s > 0)).toBe(true);
+
+      // Verify reload preserves the exact 4 photos and updated note.
+      await screen.findByText(/saved on this device/i);
+      const hydrated = await db.createWalkStore().hydrate();
+      expect(hydrated.status).toBe('ok');
+      if (hydrated.status === 'ok') {
+        expect(hydrated.photos).toHaveLength(4);
+        expect(hydrated.photos[0]!.note).toBe('Paint TU!');
+      }
+    } finally {
+      cleanup();
+      await db.resetDbConnectionForTests();
+    }
+  });
+
+  it('does not hang Export PDF or Pause walk when save-failed is latched with a debouncing note (review F2)', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:f2-${Math.random()}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const db = await import('../lib/db');
+    await db.resetDbConnectionForTests();
+    await deleteDB('pik-2-pdf');
+
+    const store = db.createWalkStore({ lockManager: db.createMemoryLockManager() });
+    const snapshots: Array<{ notes: string[] }> = [];
+    const deps = buildTestDeps(store, {
+      normalize: async (file) => ({
+        blob: new Blob([new TextEncoder().encode(file.name)], { type: 'image/jpeg' }),
+        mimeType: 'image/jpeg',
+        width: 10,
+        height: 10,
+      }),
+      renderPdf: async (snapshot) => {
+        snapshots.push({ notes: snapshot.photos.map((p) => p.note) });
+        return { bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]), filename: 'f2.pdf' };
+      },
+    });
+    const { user } = renderApp(deps);
+    try {
+      await waitForReady();
+      await user.upload(libraryInput(), [jpegFile('a.jpg')]);
+      await screen.findByText('1 of 50 photos');
+
+      // Latch the store queue into save-failed via a failing jobId write.
+      db.setDbTestHooks({
+        beforeQueuedTransaction(op) {
+          if (op === 'updateJobId') throw new db.StorageError('transaction', 'latched');
+        },
+      });
+      await user.type(screen.getByLabelText(/job \/ lot id/i), 'X');
+      await screen.findByText(/save failed/i);
+      db.resetDbTestHooks();
+
+      // Type a note (stays in debounce) and immediately click Pause walk: must settle promptly without hanging.
+      const note = screen.getByLabelText(/note \(optional\)/i);
+      fireEvent.change(note, { target: { value: 'Unsaved while blocked' } });
+      fireEvent.click(screen.getByRole('button', { name: /pause walk/i }));
+      await waitFor(() => expect(screen.getByRole('button', { name: /pause walk/i })).toBeEnabled());
+
+      // Type again and immediately click Export PDF: must complete with the latest note without hanging.
+      fireEvent.change(note, { target: { value: 'Exported while blocked' } });
+      fireEvent.click(screen.getByRole('button', { name: /^export pdf$/i }));
+      await waitFor(() => expect(screen.getByText(/PDF ready/i)).toBeInTheDocument());
+      expect(snapshots.at(-1)?.notes).toEqual(['Exported while blocked']);
+    } finally {
+      cleanup();
+      db.resetDbTestHooks();
+      await db.resetDbConnectionForTests();
+    }
+  });
 });
