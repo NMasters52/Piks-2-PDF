@@ -735,6 +735,43 @@ describe('v4 photoBlobs separation, coalescing, GC, and migration (issue #3)', (
     }
   });
 
+  it('coalesces superseded queued updateNote calls for the same photo without crossing structural ops', async () => {
+    const { store } = await setupWalk();
+    await store.appendPhoto(makePhotoInput({ id: 'a' }));
+    await store.appendPhoto(makePhotoInput({ id: 'b' }));
+
+    const gate = deferred<void>();
+    let noteTxns = 0;
+    setDbTestHooks({
+      beforeQueuedTransaction: async (op) => {
+        if (op === 'updateNote') {
+          noteTxns += 1;
+          if (noteTxns === 1) await gate.promise;
+        }
+      },
+    });
+
+    const first = store.updateNote('a', '1');
+    await Promise.resolve();
+    const second = store.updateNote('a', '12');
+    const otherPhoto = store.updateNote('b', 'note-b');
+    const third = store.updateNote('a', '123');
+    const fourth = store.updateNote('a', '1234');
+
+    gate.resolve();
+    await Promise.all([first, second, otherPhoto, third, fourth]);
+
+    // 1st ran immediately ('1'), 2nd/3rd/4th coalesced into one ('1234'), plus one for 'b'.
+    expect(noteTxns).toBe(3);
+
+    const hydrated = await createWalkStore().hydrate();
+    expect(hydrated.status).toBe('ok');
+    if (hydrated.status === 'ok') {
+      expect(hydrated.photos.find((p) => p.id === 'a')?.note).toBe('1234');
+      expect(hydrated.photos.find((p) => p.id === 'b')?.note).toBe('note-b');
+    }
+  });
+
   it('cleans up photoBlobs without orphans across removePhoto, clearWalk, switchWalk, finishExportEdit, and discardExportEdit', async () => {
     const readBlobKeys = async () => {
       const db = await openDB(DB_NAME, 4);
@@ -1060,5 +1097,28 @@ describe('v4 photoBlobs separation, coalescing, GC, and migration (issue #3)', (
     } finally {
       abSpy.mockRestore();
     }
+  });
+
+  it('settles parked waiters when discardExportEdit abandons pending jobs (review F2)', async () => {
+    const { store, walk } = await setupWalk();
+    const photo = await store.appendPhoto(makePhotoInput({ note: 'Exported' }));
+    await store.saveRecentExport({ walk, photos: [photo], filename: 'orig.pdf', pdf: new Blob(['p'], { type: 'application/pdf' }) });
+    const opened = await store.beginExportEdit(walk.id, { scrollY: 0 });
+    if (opened.status !== 'ok') throw new Error('expected edit session');
+
+    setDbTestHooks({
+      beforeQueuedTransaction(op) {
+        if (op === 'updateNote') throw new StorageError('transaction', 'injected');
+      },
+    });
+    await expect(store.updateNote(opened.photos[0]!.id, 'first')).rejects.toThrow('injected');
+    resetDbTestHooks();
+
+    // Queue a second autosave parked behind the blocked job.
+    const parked = store.updateNote(opened.photos[0]!.id, 'parked');
+    const discarded = store.discardExportEdit();
+
+    await expect(parked).rejects.toMatchObject({ precondition: true });
+    await expect(discarded).resolves.toMatchObject({ status: 'ok', walk: { id: walk.id } });
   });
 });

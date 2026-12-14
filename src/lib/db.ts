@@ -606,13 +606,27 @@ async function ensureLegacyBlobsMigrated(db: IDBPDatabase<Pik2PdfDbSchema>): Pro
   return legacyMigrationPromise;
 }
 
-type QueueJob<T> = {
-  label: string;
-  run: () => Promise<T>;
+type QueueWaiter<T> = {
   resolve: (value: T) => void;
   reject: (err: unknown) => void;
+};
+
+type QueueJob<T> = {
+  label: string;
+  notePhotoId?: string;
+  updateNoteValue?: (note: string) => void;
+  run: () => Promise<T>;
+  waiters: QueueWaiter<T>[];
   retryOnFailure: boolean;
 };
+
+function resolveWaiters<T>(job: QueueJob<T>, value: T): void {
+  for (const waiter of job.waiters) waiter.resolve(value);
+}
+
+function rejectWaiters<T>(job: QueueJob<T>, err: unknown): void {
+  for (const waiter of job.waiters) waiter.reject(err);
+}
 
 class WalkStoreImpl implements WalkStore {
   private saveState: SaveState = 'saved';
@@ -645,9 +659,9 @@ class WalkStoreImpl implements WalkStore {
 
   private blockQueue(job: QueueJob<unknown>, error: StorageError) {
     this.blockedJob = job;
-    job.reject(error);
+    rejectWaiters(job, error);
     this.pending = this.pending.filter((pending) => {
-      if (!pending.retryOnFailure) pending.reject(error);
+      if (!pending.retryOnFailure) rejectWaiters(pending, error);
       return pending.retryOnFailure;
     });
     this.emit('save-failed', error);
@@ -658,6 +672,7 @@ class WalkStoreImpl implements WalkStore {
     run: () => Promise<T>,
     retryOnFailure = true,
     abandonPending = false,
+    extra?: Pick<QueueJob<T>, 'notePhotoId' | 'updateNoteValue'>,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (this.blockedJob) {
@@ -666,14 +681,27 @@ class WalkStoreImpl implements WalkStore {
           // the edit walk being discarded — and clear the failure latch so
           // this job can run and the queue drains normally afterwards. The
           // blocked job itself was already rejected when the queue stalled.
+          const abandoned = this.pending;
           this.pending = [];
           this.blockedJob = null;
+          const discardedErr = new StorageError('transaction', 'Pending save discarded', {
+            precondition: true,
+          });
+          for (const parked of abandoned) {
+            rejectWaiters(parked, discardedErr);
+          }
         } else if (!retryOnFailure) {
           reject(this.lastError);
           return;
         }
       }
-      const job: QueueJob<T> = { label, run, resolve, reject, retryOnFailure };
+      const job: QueueJob<T> = {
+        label,
+        run,
+        waiters: [{ resolve, reject }],
+        retryOnFailure,
+        ...extra,
+      };
       this.pending.push(job as QueueJob<unknown>);
       // While a failure blocks the queue, the failure stays latched: emitting
       // 'unsaved' here would hide the banner, unblock additions, and stall.
@@ -692,12 +720,12 @@ class WalkStoreImpl implements WalkStore {
         const job = this.pending.shift()!;
         try {
           const result = await job.run();
-          job.resolve(result);
+          resolveWaiters(job, result);
         } catch (err) {
           const storageErr = toStorageError(err);
           if (!job.retryOnFailure || storageErr.precondition) {
             // Only retry autosaves. Switching walks requires a fresh user action.
-            job.reject(storageErr);
+            rejectWaiters(job, storageErr);
             continue;
           }
           this.blockQueue(job, storageErr);
@@ -901,24 +929,51 @@ class WalkStoreImpl implements WalkStore {
   }
 
   updateNote(photoId: string, note: string): Promise<void> {
-    return this.enqueue('updateNote', async () => {
-      await dbTestHooks.beforeQueuedTransaction?.('updateNote');
-      const db = await openDatabase();
-      await ensureLegacyBlobsMigrated(db);
-      const walk = await this.readCurrentWalk(db);
-      if (!walk) throw new StorageError('unknown', 'No walk', { precondition: true });
-      const tx = db.transaction(['photos', 'walks'], 'readwrite');
-      const photo = await tx.objectStore('photos').get(photoId);
-      if (!photo || photo.walkId !== walk.id) {
-        throw new StorageError('unknown', 'Photo not found', { precondition: true });
+    // Coalesce superseded note edits for the same photo while still pending in
+    // the queue (never crossing a structural mutation).
+    for (let i = this.pending.length - 1; i >= 0; i--) {
+      const job = this.pending[i]!;
+      if (job.label !== 'updateNote' && job.label !== 'updateJobId') {
+        break;
       }
-      const nextPhoto: StoredPhoto = 'blob' in photo
-        ? { ...photo, note }
-        : { ...stripPhotoBlob(photo), note };
-      await tx.objectStore('photos').put(nextPhoto);
-      await tx.objectStore('walks').put({ ...walk, updatedAt: Date.now() });
-      await tx.done;
-    });
+      if (job.notePhotoId === photoId && job.updateNoteValue) {
+        job.updateNoteValue(note);
+        return new Promise<void>((resolve, reject) => {
+          (job as QueueJob<void>).waiters.push({ resolve, reject });
+        });
+      }
+    }
+
+    let latestNote = note;
+    return this.enqueue(
+      'updateNote',
+      async () => {
+        await dbTestHooks.beforeQueuedTransaction?.('updateNote');
+        const db = await openDatabase();
+        await ensureLegacyBlobsMigrated(db);
+        const walk = await this.readCurrentWalk(db);
+        if (!walk) throw new StorageError('unknown', 'No walk', { precondition: true });
+        const tx = db.transaction(['photos', 'walks'], 'readwrite');
+        const photo = await tx.objectStore('photos').get(photoId);
+        if (!photo || photo.walkId !== walk.id) {
+          throw new StorageError('unknown', 'Photo not found', { precondition: true });
+        }
+        const nextPhoto: StoredPhoto = 'blob' in photo
+          ? { ...photo, note: latestNote }
+          : { ...stripPhotoBlob(photo), note: latestNote };
+        await tx.objectStore('photos').put(nextPhoto);
+        await tx.objectStore('walks').put({ ...walk, updatedAt: Date.now() });
+        await tx.done;
+      },
+      true,
+      false,
+      {
+        notePhotoId: photoId,
+        updateNoteValue: (next) => {
+          latestNote = next;
+        },
+      },
+    );
   }
 
   updateJobId(jobId: string): Promise<void> {
@@ -1291,16 +1346,16 @@ class WalkStoreImpl implements WalkStore {
     this.running = true;
     try {
       const result = await job.run();
-      job.resolve(result);
+      resolveWaiters(job, result);
       while (this.pending.length > 0) {
         const next = this.pending.shift()!;
         try {
           const nextResult = await next.run();
-          next.resolve(nextResult);
+          resolveWaiters(next, nextResult);
         } catch (err) {
           const storageErr = toStorageError(err);
           if (!next.retryOnFailure || storageErr.precondition) {
-            next.reject(storageErr);
+            rejectWaiters(next, storageErr);
             continue;
           }
           this.blockQueue(next, storageErr);
@@ -1313,6 +1368,9 @@ class WalkStoreImpl implements WalkStore {
       this.blockQueue(job, storageErr);
     } finally {
       this.running = false;
+      if (!this.blockedJob && this.pending.length > 0) {
+        void this.pump();
+      }
     }
   }
 
