@@ -774,4 +774,105 @@ describe('debounced note persistence and WebKit corruption regression (issue #3)
       await db.resetDbConnectionForTests();
     }
   });
+
+  it('unblocks Export PDF, Pause walk, Save draft, and Edit walk when an earlier in-flight autosave fails mid-flush', async () => {
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:midflight-${Math.random()}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const db = await import('../lib/db');
+
+    const runScenario = async (
+      action: 'export' | 'pause' | 'park' | 'edit',
+    ) => {
+      await db.resetDbConnectionForTests();
+      await deleteDB('pik-2-pdf');
+      const store = db.createWalkStore({ lockManager: db.createMemoryLockManager() });
+      const snapshots: Array<{ notes: string[] }> = [];
+      const deps = buildTestDeps(store, {
+        normalize: async (file) => ({
+          blob: new Blob([new TextEncoder().encode(file.name)], { type: 'image/jpeg' }),
+          mimeType: 'image/jpeg',
+          width: 10,
+          height: 10,
+        }),
+        renderPdf: async (snapshot) => {
+          snapshots.push({ notes: snapshot.photos.map((p) => p.note) });
+          return { bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]), filename: 'midflight.pdf' };
+        },
+      });
+      const { user } = renderApp(deps);
+      try {
+        await waitForReady();
+        await user.upload(libraryInput(), [jpegFile('a.jpg')]);
+        await screen.findByText('1 of 50 photos');
+
+        if (action === 'edit') {
+          await user.click(screen.getByRole('button', { name: /^export pdf$/i }));
+          await screen.findByText(/PDF ready/i);
+          await user.click(screen.getByRole('button', { name: /dismiss/i }));
+        }
+
+        // Hold an earlier autosave (updateJobId) in flight so the queue is 'unsaved'
+        // when the action starts, then fail it mid-flush so blockQueue parks the note.
+        let failJob!: () => void;
+        let jobStarted!: () => void;
+        const jobStartedPromise = new Promise<void>((r) => { jobStarted = r; });
+        const jobGate = new Promise<void>((_resolve, reject) => {
+          failJob = () => reject(new db.StorageError('transaction', 'mid-flight failure'));
+        });
+        db.setDbTestHooks({
+          beforeQueuedTransaction: async (op) => {
+            if (op === 'updateJobId') {
+              jobStarted();
+              await jobGate;
+            }
+          },
+        });
+
+        fireEvent.change(screen.getByLabelText(/job \/ lot id/i), { target: { value: 'J-RACE' } });
+        await jobStartedPromise;
+
+        // Queue a debounced note edit (still in pendingNotesRef while queue is 'unsaved').
+        const note = screen.getByLabelText(/note \(optional\)/i);
+        fireEvent.change(note, { target: { value: 'Mid-flight note' } });
+
+        if (action === 'export') {
+          fireEvent.click(screen.getByRole('button', { name: /^export pdf$/i }));
+          failJob();
+          await screen.findByText(/PDF ready/i);
+          expect(snapshots.at(-1)?.notes).toEqual(['Mid-flight note']);
+        } else if (action === 'pause') {
+          fireEvent.click(screen.getByRole('button', { name: /pause walk/i }));
+          failJob();
+          await screen.findByText(/save failed/i);
+          await waitFor(() =>
+            expect(screen.getByRole('button', { name: /pause walk/i })).toBeEnabled(),
+          );
+        } else if (action === 'park') {
+          fireEvent.click(screen.getByRole('button', { name: /^new walk$/i }));
+          const dialog = await screen.findByRole('dialog');
+          fireEvent.click(within(dialog).getByRole('button', { name: /save draft/i }));
+          failJob();
+          await within(dialog).findByText(/could not switch walks/i);
+          expect(within(dialog).getByRole('button', { name: /keep editing/i })).toBeEnabled();
+        } else {
+          fireEvent.click(screen.getByRole('button', { name: /recent exports/i }));
+          const dialog = await screen.findByRole('dialog', { name: /recent exports/i });
+          const editBtn = await within(dialog).findByRole('button', { name: /edit walk/i });
+          fireEvent.click(editBtn);
+          failJob();
+          await within(dialog).findByText(/could not open the export for editing/i);
+          expect(within(dialog).getByRole('button', { name: /^close$/i })).toBeEnabled();
+        }
+      } finally {
+        cleanup();
+        db.resetDbTestHooks();
+        await db.resetDbConnectionForTests();
+      }
+    };
+
+    await runScenario('export');
+    await runScenario('pause');
+    await runScenario('park');
+    await runScenario('edit');
+  });
 });
