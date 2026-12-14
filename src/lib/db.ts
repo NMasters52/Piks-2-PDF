@@ -55,7 +55,35 @@ export type ExportEdit = {
   unstartedJobId?: string;
 };
 
-type StoredExportEdit = ExportEdit & {
+type PhotoMetadata = Omit<WalkPhoto, 'blob'>;
+
+/** v4 records omit `blob`; legacy v1–v3 records retain `blob` until migrated. */
+type StoredPhoto = PhotoMetadata & {
+  blob?: Blob;
+};
+
+type StoredExportArtifact = {
+  filename: string;
+  pdfBytes?: ArrayBuffer;
+  pdf?: Blob;
+};
+
+type StoredRecentExportPhoto = PhotoMetadata & {
+  bytes?: ArrayBuffer;
+  blob?: Blob;
+};
+
+type StoredRecentExport = {
+  filename: string;
+  pdfBytes?: ArrayBuffer;
+  pdf?: Blob;
+  walk: Walk;
+  photos: StoredRecentExportPhoto[];
+  exportedAt: number;
+};
+
+type StoredExportEdit = Omit<ExportEdit, 'previous'> & {
+  previous: StoredExportArtifact;
   sourceId: string;
   suspendedWalk?: Walk;
 };
@@ -139,7 +167,7 @@ export interface WalkStore {
 }
 
 const DB_NAME = 'pik-2-pdf';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const WRITER_LOCK = 'pik-2-pdf-writer';
 
 interface Pik2PdfDbSchema extends DBSchema {
@@ -149,7 +177,7 @@ interface Pik2PdfDbSchema extends DBSchema {
   };
   recentExports: {
     key: string;
-    value: RecentExport;
+    value: StoredRecentExport;
   };
   exportEdit: {
     key: string;
@@ -161,8 +189,12 @@ interface Pik2PdfDbSchema extends DBSchema {
   };
   photos: {
     key: string;
-    value: WalkPhoto;
+    value: StoredPhoto;
     indexes: { byWalkId: string };
+  };
+  photoBlobs: {
+    key: string;
+    value: ArrayBuffer;
   };
 }
 
@@ -234,8 +266,12 @@ export function createMemoryLockManager(): LockManagerLike & { _held: boolean } 
 let sharedDbPromise: Promise<IDBPDatabase<Pik2PdfDbSchema>> | null = null;
 let upgradeBlocked = false;
 const upgradeBlockedListeners = new Set<() => void>();
+let legacyMigrationDone = false;
+let legacyMigrationPromise: Promise<void> | null = null;
 
 async function closeDatabase(): Promise<void> {
+  legacyMigrationDone = false;
+  legacyMigrationPromise = null;
   if (sharedDbPromise) {
     const db = await sharedDbPromise;
     db.close();
@@ -262,6 +298,9 @@ function openDatabase(): Promise<IDBPDatabase<Pik2PdfDbSchema>> {
         if (oldVersion < 3) {
           db.createObjectStore('recentExports', { keyPath: 'walk.id' });
           db.createObjectStore('exportEdit');
+        }
+        if (oldVersion < 4) {
+          db.createObjectStore('photoBlobs');
         }
         // Future: non-destructive migrations only — never drop stores here.
         void transaction;
@@ -292,8 +331,279 @@ function toStorageError(err: unknown): StorageError {
   return new StorageError('unknown', message, { cause: err });
 }
 
-function sortPhotos(photos: WalkPhoto[]): WalkPhoto[] {
+function sortPhotos<T extends { order: number }>(photos: T[]): T[] {
   return [...photos].sort((a, b) => a.order - b.order);
+}
+
+function isArrayBufferLike(value: unknown): value is ArrayBuffer {
+  return (
+    value instanceof ArrayBuffer ||
+    Object.prototype.toString.call(value) === '[object ArrayBuffer]'
+  );
+}
+
+function toStandaloneArrayBuffer(value: ArrayBuffer | ArrayBufferView): ArrayBuffer {
+  if (isArrayBufferLike(value)) {
+    return value;
+  }
+  return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer;
+}
+
+function isReadableBinary(value: unknown): value is Blob | ArrayBuffer | ArrayBufferView {
+  if (!value) return false;
+  if (isArrayBufferLike(value) || ArrayBuffer.isView(value)) return true;
+  return typeof (value as Blob).arrayBuffer === 'function';
+}
+
+async function blobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (!isReadableBinary(blob)) {
+    throw new StorageError('transaction', 'Invalid binary data');
+  }
+  if (isArrayBufferLike(blob) || ArrayBuffer.isView(blob)) {
+    return toStandaloneArrayBuffer(blob);
+  }
+  const buffer = await blob.arrayBuffer();
+  return toStandaloneArrayBuffer(buffer);
+}
+
+function bytesToBlob(bytes: ArrayBuffer | ArrayBufferView, type: string): Blob {
+  return new Blob([toStandaloneArrayBuffer(bytes)], { type });
+}
+
+function stripPhotoBlob(photo: PhotoMetadata): PhotoMetadata {
+  return {
+    id: photo.id,
+    walkId: photo.walkId,
+    mimeType: photo.mimeType,
+    width: photo.width,
+    height: photo.height,
+    note: photo.note,
+    createdAt: photo.createdAt,
+    order: photo.order,
+  };
+}
+
+function hydrateStoredPhoto(row: StoredPhoto, bytes: ArrayBuffer | undefined): WalkPhoto {
+  const blob = bytes !== undefined
+    ? bytesToBlob(bytes, row.mimeType)
+    : row.blob;
+  if (!blob) {
+    throw new StorageError('transaction', `Missing image data for photo ${row.id}`);
+  }
+  return {
+    ...stripPhotoBlob(row),
+    blob,
+  };
+}
+
+function hydrateRecentExport(entry: StoredRecentExport): RecentExport {
+  const pdf = entry.pdfBytes !== undefined
+    ? bytesToBlob(entry.pdfBytes, 'application/pdf')
+    : entry.pdf;
+  if (!pdf) {
+    throw new StorageError('transaction', `Missing PDF data for export ${entry.walk.id}`);
+  }
+  return {
+    filename: entry.filename,
+    pdf,
+    walk: entry.walk,
+    photos: sortPhotos(
+      entry.photos.map((photo) => {
+        const blob = photo.bytes !== undefined
+          ? bytesToBlob(photo.bytes, photo.mimeType)
+          : photo.blob;
+        if (!blob) {
+          throw new StorageError('transaction', `Missing photo data in export ${entry.walk.id}`);
+        }
+        return {
+          ...stripPhotoBlob(photo),
+          blob,
+        };
+      }),
+    ),
+    exportedAt: entry.exportedAt,
+  };
+}
+
+function hydrateExportEdit(stored: StoredExportEdit | undefined): ExportEdit | undefined {
+  if (!stored) return undefined;
+  const pdf = stored.previous.pdfBytes !== undefined
+    ? bytesToBlob(stored.previous.pdfBytes, 'application/pdf')
+    : stored.previous.pdf;
+  if (!pdf) {
+    throw new StorageError('transaction', 'Missing previous PDF data for export edit');
+  }
+  const { sourceId: _sourceId, suspendedWalk: _suspendedWalk, ...rest } = stored;
+  void _sourceId;
+  void _suspendedWalk;
+  return {
+    ...rest,
+    previous: {
+      filename: stored.previous.filename,
+      pdf,
+    },
+  };
+}
+
+async function ensureLegacyBlobsMigrated(db: IDBPDatabase<Pik2PdfDbSchema>): Promise<void> {
+  if (legacyMigrationDone) return;
+  if (legacyMigrationPromise) return legacyMigrationPromise;
+
+  legacyMigrationPromise = (async () => {
+    const readTx = db.transaction(['photos', 'recentExports', 'exportEdit']);
+    const [allPhotos, allExports, currentEdit] = await Promise.all([
+      readTx.objectStore('photos').getAll(),
+      readTx.objectStore('recentExports').getAll(),
+      readTx.objectStore('exportEdit').get('current'),
+    ]);
+    await readTx.done;
+
+    const legacyPhotos = allPhotos.filter((row) => isReadableBinary(row.blob));
+    const legacyExports = allExports.filter(
+      (entry) =>
+        isReadableBinary(entry.pdf) || entry.photos.some((p) => isReadableBinary(p.blob)),
+    );
+    const hasLegacyEdit =
+      currentEdit !== undefined && isReadableBinary(currentEdit.previous.pdf);
+
+    if (legacyPhotos.length === 0 && legacyExports.length === 0 && !hasLegacyEdit) {
+      legacyMigrationDone = true;
+      return;
+    }
+
+    // Convert every legacy Blob to ArrayBuffer outside any IndexedDB transaction
+    // so awaiting Blob.arrayBuffer() never auto-commits a transaction. Tolerance
+    // is per-record: an already-corrupted legacy WebKit Blob must not brick
+    // hydration or the save queue for the rest of the walk.
+    const convertedPhotos = (
+      await Promise.all(
+        legacyPhotos.map(async (row) => {
+          try {
+            return { id: row.id, bytes: await blobToArrayBuffer(row.blob!) };
+          } catch {
+            return null;
+          }
+        }),
+      )
+    ).filter((item) => item !== null);
+
+    const convertedExports = (
+      await Promise.all(
+        legacyExports.map(async (entry) => {
+          try {
+            const pdfBytes =
+              entry.pdfBytes !== undefined
+                ? toStandaloneArrayBuffer(entry.pdfBytes)
+                : await blobToArrayBuffer(entry.pdf!);
+            const photos = await Promise.all(
+              entry.photos.map(async (photo) => ({
+                ...stripPhotoBlob(photo),
+                bytes:
+                  photo.bytes !== undefined
+                    ? toStandaloneArrayBuffer(photo.bytes)
+                    : await blobToArrayBuffer(photo.blob!),
+              })),
+            );
+            return {
+              walkId: entry.walk.id,
+              exportedAt: entry.exportedAt,
+              pdfBytes,
+              photos,
+            };
+          } catch {
+            return null;
+          }
+        }),
+      )
+    ).filter((item) => item !== null);
+
+    let convertedEditPdfBytes: ArrayBuffer | undefined;
+    if (hasLegacyEdit) {
+      try {
+        convertedEditPdfBytes =
+          currentEdit.previous.pdfBytes !== undefined
+            ? toStandaloneArrayBuffer(currentEdit.previous.pdfBytes)
+            : await blobToArrayBuffer(currentEdit.previous.pdf!);
+      } catch {
+        convertedEditPdfBytes = undefined;
+      }
+    }
+
+    if (
+      convertedPhotos.length === 0 &&
+      convertedExports.length === 0 &&
+      convertedEditPdfBytes === undefined
+    ) {
+      legacyMigrationDone = true;
+      return;
+    }
+
+    const writeTx = db.transaction(['photos', 'photoBlobs', 'recentExports', 'exportEdit'], 'readwrite');
+    const photoStore = writeTx.objectStore('photos');
+    const photoBlobStore = writeTx.objectStore('photoBlobs');
+    const recentExportStore = writeTx.objectStore('recentExports');
+    const exportEditStore = writeTx.objectStore('exportEdit');
+
+    try {
+      for (const { id, bytes } of convertedPhotos) {
+        const current = await photoStore.get(id);
+        if (!current) continue;
+        const existingBytes = await photoBlobStore.get(id);
+        if (existingBytes === undefined) {
+          await photoBlobStore.put(bytes, id);
+        }
+        if ('blob' in current) {
+          await photoStore.put(stripPhotoBlob(current));
+        }
+      }
+
+      for (const converted of convertedExports) {
+        const current = await recentExportStore.get(converted.walkId);
+        if (!current || current.exportedAt !== converted.exportedAt) continue;
+        if (current.pdf !== undefined || current.photos.some((p) => p.blob !== undefined)) {
+          await recentExportStore.put({
+            filename: current.filename,
+            pdfBytes: converted.pdfBytes,
+            walk: current.walk,
+            photos: converted.photos,
+            exportedAt: current.exportedAt,
+          });
+        }
+      }
+
+      if (convertedEditPdfBytes !== undefined) {
+        const current = await exportEditStore.get('current');
+        if (current && current.previous.pdf !== undefined) {
+          await exportEditStore.put(
+            {
+              ...current,
+              previous: {
+                filename: current.previous.filename,
+                pdfBytes: convertedEditPdfBytes,
+              },
+            },
+            'current',
+          );
+        }
+      }
+
+      await writeTx.done;
+      legacyMigrationDone = true;
+    } catch (err) {
+      try {
+        writeTx.abort();
+      } catch {
+        /* Already aborted. */
+      }
+      await writeTx.done.catch(() => undefined);
+      throw err;
+    }
+  })().catch((err) => {
+    legacyMigrationPromise = null;
+    throw err;
+  });
+
+  return legacyMigrationPromise;
 }
 
 type QueueJob<T> = {
@@ -312,6 +622,7 @@ class WalkStoreImpl implements WalkStore {
   private running = false;
   private blockedJob: QueueJob<unknown> | null = null;
   private readonly lockManager: LockManagerLike | null;
+  private readOnly = false;
   private releaseRequested = false;
   private releaseLock: (() => void) | null = null;
   private lockRequest: Promise<unknown> | null = null;
@@ -409,21 +720,29 @@ class WalkStoreImpl implements WalkStore {
     // not write (UI goes read-only).
     this.releaseRequested = false;
     const locks = this.lockManager;
-    if (!locks) return false;
+    if (!locks) {
+      this.readOnly = true;
+      return false;
+    }
     return new Promise<boolean>((resolve) => {
       this.lockRequest = locks
         .request(WRITER_LOCK, { mode: 'exclusive', ifAvailable: true }, (lock) => {
           if (!lock || this.releaseRequested) {
+            this.readOnly = true;
             resolve(false);
             return undefined;
           }
+          this.readOnly = false;
           const hold = new Promise<void>((release) => {
             this.releaseLock = release;
           });
           resolve(true);
           return hold;
         })
-        .catch(() => resolve(false));
+        .catch(() => {
+          this.readOnly = true;
+          resolve(false);
+        });
     });
   }
 
@@ -443,11 +762,22 @@ class WalkStoreImpl implements WalkStore {
     try {
       if (upgradeBlocked) onUpgradeBlocked?.();
       const db = await openDatabase();
-      const tx = db.transaction(['walks', 'photos']);
+      if (!this.readOnly) {
+        await ensureLegacyBlobsMigrated(db);
+      }
+      const tx = db.transaction(['walks', 'photos', 'photoBlobs']);
       const walk = (await tx.objectStore('walks').getAll())[0];
       if (!walk) return { status: 'empty' };
-      const photos = await tx.objectStore('photos').index('byWalkId').getAll(walk.id);
-      return { status: 'ok', walk, photos: sortPhotos(photos) };
+      const photosMeta = sortPhotos(
+        await tx.objectStore('photos').index('byWalkId').getAll(walk.id),
+      );
+      const photoBlobStore = tx.objectStore('photoBlobs');
+      const photoBytes = await Promise.all(photosMeta.map((row) => photoBlobStore.get(row.id)));
+      return {
+        status: 'ok',
+        walk,
+        photos: photosMeta.map((row, index) => hydrateStoredPhoto(row, photoBytes[index])),
+      };
     } catch (err) {
       throw toStorageError(err);
     } finally {
@@ -489,25 +819,40 @@ class WalkStoreImpl implements WalkStore {
     return this.enqueue('appendPhoto', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('appendPhoto');
       const db = await openDatabase();
+      await ensureLegacyBlobsMigrated(db);
       const walk = await this.readCurrentWalk(db);
       if (!walk) {
         throw new StorageError('unknown', 'No walk to append to', { precondition: true });
       }
-      const tx = db.transaction(['photos', 'walks'], 'readwrite');
+      // Convert Blob -> ArrayBuffer outside the IDB transaction so WebKit's
+      // external .blob file mechanism is never used.
+      const bytes = await blobToArrayBuffer(photo.blob);
+      const tx = db.transaction(['photos', 'photoBlobs', 'walks'], 'readwrite');
       const photoStore = tx.objectStore('photos');
+      const photoBlobStore = tx.objectStore('photoBlobs');
       const walkStore = tx.objectStore('walks');
       const committedCount = await photoStore.index('byWalkId').count(walk.id);
       if (committedCount >= MAX_PHOTOS) {
         await tx.done;
         throw new StorageError('quota', `Cannot exceed ${MAX_PHOTOS} photos`);
       }
-      const record: WalkPhoto = { ...photo, walkId: walk.id, order: committedCount };
-      dbTestHooks.beforeAppendPhotoPut?.({ photoId: record.id, committedCount });
-      await photoStore.put(record);
+      const metadata: PhotoMetadata = {
+        id: photo.id,
+        walkId: walk.id,
+        mimeType: photo.mimeType,
+        width: photo.width,
+        height: photo.height,
+        note: photo.note,
+        createdAt: photo.createdAt,
+        order: committedCount,
+      };
+      dbTestHooks.beforeAppendPhotoPut?.({ photoId: metadata.id, committedCount });
+      await photoStore.put(metadata);
+      await photoBlobStore.put(bytes, metadata.id);
       const updatedWalk: Walk = { ...walk, updatedAt: Date.now() };
       await walkStore.put(updatedWalk);
       await tx.done;
-      return record;
+      return { ...metadata, blob: bytesToBlob(bytes, metadata.mimeType) };
     });
   }
 
@@ -515,12 +860,14 @@ class WalkStoreImpl implements WalkStore {
     return this.enqueue('removePhoto', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('removePhoto');
       const db = await openDatabase();
+      await ensureLegacyBlobsMigrated(db);
       const walk = await this.readCurrentWalk(db);
       if (!walk) {
         throw new StorageError('unknown', 'No walk', { precondition: true });
       }
-      const tx = db.transaction(['photos', 'walks'], 'readwrite');
+      const tx = db.transaction(['photos', 'photoBlobs', 'walks'], 'readwrite');
       const photoStore = tx.objectStore('photos');
+      const photoBlobStore = tx.objectStore('photoBlobs');
       const walkStore = tx.objectStore('walks');
       const existing = await photoStore.get(photoId);
       if (!existing || existing.walkId !== walk.id) {
@@ -528,17 +875,28 @@ class WalkStoreImpl implements WalkStore {
         return this.readPhotosForWalk(db, walk.id);
       }
       await photoStore.delete(photoId);
-      const remaining = sortPhotos(
+      await photoBlobStore.delete(photoId);
+      const remainingMeta = sortPhotos(
         await photoStore.index('byWalkId').getAll(walk.id),
       );
-      for (let i = 0; i < remaining.length; i++) {
-        const next = { ...remaining[i], order: i };
-        remaining[i] = next;
-        await photoStore.put(next);
+      const remainingBytes = await Promise.all(
+        remainingMeta.map((row) => photoBlobStore.get(row.id)),
+      );
+      for (let i = 0; i < remainingMeta.length; i++) {
+        const current = remainingMeta[i]!;
+        const hasMigratedBytes = remainingBytes[i] !== undefined;
+        const shouldStripBlob = 'blob' in current && hasMigratedBytes;
+        if (current.order !== i || shouldStripBlob) {
+          const next: StoredPhoto = hasMigratedBytes
+            ? { ...stripPhotoBlob(current), order: i }
+            : { ...current, order: i };
+          remainingMeta[i] = next;
+          await photoStore.put(next);
+        }
       }
       await walkStore.put({ ...walk, updatedAt: Date.now() });
       await tx.done;
-      return remaining;
+      return remainingMeta.map((row, index) => hydrateStoredPhoto(row, remainingBytes[index]));
     });
   }
 
@@ -546,6 +904,7 @@ class WalkStoreImpl implements WalkStore {
     return this.enqueue('updateNote', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('updateNote');
       const db = await openDatabase();
+      await ensureLegacyBlobsMigrated(db);
       const walk = await this.readCurrentWalk(db);
       if (!walk) throw new StorageError('unknown', 'No walk', { precondition: true });
       const tx = db.transaction(['photos', 'walks'], 'readwrite');
@@ -553,7 +912,10 @@ class WalkStoreImpl implements WalkStore {
       if (!photo || photo.walkId !== walk.id) {
         throw new StorageError('unknown', 'Photo not found', { precondition: true });
       }
-      await tx.objectStore('photos').put({ ...photo, note });
+      const nextPhoto: StoredPhoto = 'blob' in photo
+        ? { ...photo, note }
+        : { ...stripPhotoBlob(photo), note };
+      await tx.objectStore('photos').put(nextPhoto);
       await tx.objectStore('walks').put({ ...walk, updatedAt: Date.now() });
       await tx.done;
     });
@@ -611,13 +973,16 @@ class WalkStoreImpl implements WalkStore {
     return this.enqueue('clearWalk', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('clearWalk');
       const db = await openDatabase();
+      await ensureLegacyBlobsMigrated(db);
       const walk = await this.readCurrentWalk(db);
       if (!walk) return;
-      const tx = db.transaction(['photos', 'walks'], 'readwrite');
+      const tx = db.transaction(['photos', 'photoBlobs', 'walks'], 'readwrite');
       const photoStore = tx.objectStore('photos');
-      const photos = await photoStore.index('byWalkId').getAll(walk.id);
-      for (const p of photos) {
-        await photoStore.delete(p.id);
+      const photoBlobStore = tx.objectStore('photoBlobs');
+      const photoIds = await photoStore.index('byWalkId').getAllKeys(walk.id);
+      for (const id of photoIds) {
+        await photoStore.delete(id);
+        await photoBlobStore.delete(id);
       }
       await tx.objectStore('walks').delete(walk.id);
       await tx.done;
@@ -627,13 +992,21 @@ class WalkStoreImpl implements WalkStore {
   async listRecentExports(): Promise<RecentExport[]> {
     const db = await openDatabase();
     const entries = await db.getAll('recentExports');
-    return entries.sort((a, b) => b.exportedAt - a.exportedAt);
+    return entries.map(hydrateRecentExport).sort((a, b) => b.exportedAt - a.exportedAt);
   }
 
   saveRecentExport(entry: Omit<RecentExport, 'exportedAt'>): Promise<void> {
     return this.enqueue('saveRecentExport', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('saveRecentExport');
       const db = await openDatabase();
+      await ensureLegacyBlobsMigrated(db);
+      const pdfBytes = await blobToArrayBuffer(entry.pdf);
+      const storedPhotos: StoredRecentExportPhoto[] = await Promise.all(
+        sortPhotos(entry.photos).map(async (photo) => ({
+          ...stripPhotoBlob(photo),
+          bytes: await blobToArrayBuffer(photo.blob),
+        })),
+      );
       const tx = db.transaction('recentExports', 'readwrite');
       try {
         const entries = (await tx.store.getAll()).sort((a, b) => b.exportedAt - a.exportedAt);
@@ -642,7 +1015,13 @@ class WalkStoreImpl implements WalkStore {
         const evicted = entries.filter(({ walk }) => walk.id !== entry.walk.id)
           .slice(MAX_RECENT_EXPORTS - 1);
         for (const { walk } of evicted) await tx.store.delete(walk.id);
-        await tx.store.put({ ...entry, exportedAt });
+        await tx.store.put({
+          filename: entry.filename,
+          pdfBytes,
+          walk: entry.walk,
+          photos: storedPhotos,
+          exportedAt,
+        });
         await tx.done;
       } catch (error) {
         try { tx.abort(); } catch { /* Already aborted. */ }
@@ -654,16 +1033,19 @@ class WalkStoreImpl implements WalkStore {
 
   async getExportEdit(): Promise<ExportEdit | undefined> {
     const db = await openDatabase();
-    return db.get('exportEdit', 'current');
+    return hydrateExportEdit(await db.get('exportEdit', 'current'));
   }
 
   beginExportEdit(id: string, position: Omit<ExportEdit, 'previous'>): Promise<HydrationResult> {
     return this.enqueue('beginExportEdit', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('beginExportEdit');
       const db = await openDatabase();
-      const tx = db.transaction(['recentExports', 'exportEdit', 'walks', 'photos'], 'readwrite');
+      await ensureLegacyBlobsMigrated(db);
+      const tx = db.transaction(['recentExports', 'exportEdit', 'walks', 'photos', 'photoBlobs'], 'readwrite');
       const walks = tx.objectStore('walks');
       const session = tx.objectStore('exportEdit');
+      const photoStore = tx.objectStore('photos');
+      const photoBlobStore = tx.objectStore('photoBlobs');
       try {
         const [entry, edit, [suspendedWalk]] = await Promise.all([
           tx.objectStore('recentExports').get(id),
@@ -671,24 +1053,45 @@ class WalkStoreImpl implements WalkStore {
           walks.getAll(),
         ]);
         if (!entry || edit) throw new StorageError('transaction', 'This export cannot be edited.');
+        if (entry.pdfBytes === undefined) {
+          throw new StorageError('transaction', 'This export is missing PDF data.');
+        }
         // Use fresh keys because the same walk may still be active or parked.
         const walk: Walk = { ...entry.walk, id: crypto.randomUUID(), status: 'active' };
-        const photos = entry.photos.map((photo) => ({
-          ...photo,
-          id: crypto.randomUUID(),
-          walkId: walk.id,
-        }));
+        const clonedPhotos = sortPhotos(entry.photos).map((photo) => {
+          if (photo.bytes === undefined) {
+            throw new StorageError('transaction', `Missing image data for photo ${photo.id}`);
+          }
+          const metadata: PhotoMetadata = {
+            ...stripPhotoBlob(photo),
+            id: crypto.randomUUID(),
+            walkId: walk.id,
+          };
+          return { metadata, bytes: toStandaloneArrayBuffer(photo.bytes) };
+        });
         if (suspendedWalk) await walks.delete(suspendedWalk.id);
         await walks.put(walk);
-        await Promise.all(photos.map((photo) => tx.objectStore('photos').put(photo)));
+        await Promise.all(
+          clonedPhotos.flatMap(({ metadata, bytes }) => [
+            photoStore.put(metadata),
+            photoBlobStore.put(bytes, metadata.id),
+          ]),
+        );
         await session.put({
           ...position,
           sourceId: id,
           suspendedWalk,
-          previous: { filename: entry.filename, pdf: entry.pdf },
+          previous: { filename: entry.filename, pdfBytes: toStandaloneArrayBuffer(entry.pdfBytes) },
         }, 'current');
         await tx.done;
-        return { status: 'ok', walk, photos: sortPhotos(photos) };
+        return {
+          status: 'ok',
+          walk,
+          photos: clonedPhotos.map(({ metadata, bytes }) => ({
+            ...metadata,
+            blob: bytesToBlob(bytes, metadata.mimeType),
+          })),
+        };
       } catch (error) {
         try { tx.abort(); } catch { /* Already aborted. */ }
         await tx.done.catch(() => undefined);
@@ -708,35 +1111,63 @@ class WalkStoreImpl implements WalkStore {
   private async finishEditTransaction(artifact?: ExportArtifact): Promise<HydrationResult> {
     await dbTestHooks.beforeQueuedTransaction?.('finishExportEdit');
     const db = await openDatabase();
-    const tx = db.transaction(['recentExports', 'exportEdit', 'walks', 'photos'], 'readwrite');
+    await ensureLegacyBlobsMigrated(db);
+    const artifactPdfBytes = artifact ? await blobToArrayBuffer(artifact.pdf) : undefined;
+    const tx = db.transaction(['recentExports', 'exportEdit', 'walks', 'photos', 'photoBlobs'], 'readwrite');
     const walks = tx.objectStore('walks');
     const session = tx.objectStore('exportEdit');
     const photoStore = tx.objectStore('photos');
+    const photoBlobStore = tx.objectStore('photoBlobs');
     const byWalk = photoStore.index('byWalkId');
     try {
       const [edit, [walk]] = await Promise.all([session.get('current'), walks.getAll()]);
       if (!edit || !walk) throw new StorageError('transaction', 'No export is being edited.');
-      const photos = await byWalk.getAll(walk.id);
-      if (artifact) {
+      const photosMeta = sortPhotos(await byWalk.getAll(walk.id));
+      const photoBytes = await Promise.all(photosMeta.map((p) => photoBlobStore.get(p.id)));
+      if (artifact && artifactPdfBytes !== undefined) {
         const history = tx.objectStore('recentExports');
         const entries = await history.getAll();
         const latest = Math.max(0, ...entries.map((entry) => entry.exportedAt));
+        const storedPhotos: StoredRecentExportPhoto[] = photosMeta.map((photo, index) => {
+          const bytes = photoBytes[index];
+          if (bytes === undefined) {
+            throw new StorageError('transaction', `Missing image data for photo ${photo.id}`);
+          }
+          return {
+            ...stripPhotoBlob(photo),
+            walkId: edit.sourceId,
+            bytes: toStandaloneArrayBuffer(bytes),
+          };
+        });
         await history.put({
-          ...artifact,
+          filename: artifact.filename,
+          pdfBytes: artifactPdfBytes,
           walk: { ...walk, id: edit.sourceId },
-          photos: sortPhotos(photos.map((photo) => ({ ...photo, walkId: edit.sourceId }))),
+          photos: storedPhotos,
           exportedAt: Math.max(Date.now(), latest + 1),
         });
       }
-      await Promise.all(photos.map((photo) => photoStore.delete(photo.id)));
+      await Promise.all(
+        photosMeta.flatMap((photo) => [
+          photoStore.delete(photo.id),
+          photoBlobStore.delete(photo.id),
+        ]),
+      );
       await walks.delete(walk.id);
       await session.delete('current');
       const suspended = edit.suspendedWalk;
-      const restoredPhotos = suspended ? await byWalk.getAll(suspended.id) : [];
+      const restoredMeta = suspended ? sortPhotos(await byWalk.getAll(suspended.id)) : [];
+      const restoredBytes = suspended
+        ? await Promise.all(restoredMeta.map((photo) => photoBlobStore.get(photo.id)))
+        : [];
       if (suspended) await walks.put(suspended);
       await tx.done;
       return suspended
-        ? { status: 'ok', walk: suspended, photos: sortPhotos(restoredPhotos) }
+        ? {
+            status: 'ok',
+            walk: suspended,
+            photos: restoredMeta.map((row, index) => hydrateStoredPhoto(row, restoredBytes[index])),
+          }
         : { status: 'empty' };
     } catch (error) {
       try { tx.abort(); } catch { /* Already aborted. */ }
@@ -769,10 +1200,12 @@ class WalkStoreImpl implements WalkStore {
     return this.enqueue('switchWalk', async () => {
       await dbTestHooks.beforeQueuedTransaction?.('switchWalk');
       const db = await openDatabase();
-      const tx = db.transaction(['walks', 'drafts', 'photos'], 'readwrite');
+      await ensureLegacyBlobsMigrated(db);
+      const tx = db.transaction(['walks', 'drafts', 'photos', 'photoBlobs'], 'readwrite');
       const walks = tx.objectStore('walks');
       const parked = tx.objectStore('drafts');
       const photos = tx.objectStore('photos');
+      const photoBlobs = tx.objectStore('photoBlobs');
       const photosByWalk = photos.index('byWalkId');
 
       try {
@@ -798,7 +1231,9 @@ class WalkStoreImpl implements WalkStore {
         const remove = replacement ?? (current === 'discard' ? active : undefined);
         if (remove) {
           const photoIds = await photosByWalk.getAllKeys(remove.id);
-          await Promise.all(photoIds.map((id) => photos.delete(id)));
+          await Promise.all(
+            photoIds.flatMap((id) => [photos.delete(id), photoBlobs.delete(id)]),
+          );
           await (replacement ? parked : walks).delete(remove.id);
         }
         if (current === 'park' && active) {
@@ -811,11 +1246,18 @@ class WalkStoreImpl implements WalkStore {
         }
 
         const walk: Walk = { ...opening, status: 'active' };
-        const restoredPhotos = await photosByWalk.getAll(walk.id);
+        const restoredMeta = sortPhotos(await photosByWalk.getAll(walk.id));
+        const restoredBytes = await Promise.all(
+          restoredMeta.map((row) => photoBlobs.get(row.id)),
+        );
         await walks.put(walk);
         await parked.delete(walk.id);
         await tx.done;
-        return { status: 'ok', walk, photos: sortPhotos(restoredPhotos) };
+        return {
+          status: 'ok',
+          walk,
+          photos: restoredMeta.map((row, index) => hydrateStoredPhoto(row, restoredBytes[index])),
+        };
       } catch (err) {
         try {
           tx.abort();
@@ -883,7 +1325,11 @@ class WalkStoreImpl implements WalkStore {
     db: IDBPDatabase<Pik2PdfDbSchema>,
     walkId: string,
   ): Promise<WalkPhoto[]> {
-    return sortPhotos(await db.transaction('photos').store.index('byWalkId').getAll(walkId));
+    const tx = db.transaction(['photos', 'photoBlobs']);
+    const meta = sortPhotos(await tx.objectStore('photos').index('byWalkId').getAll(walkId));
+    const photoBlobStore = tx.objectStore('photoBlobs');
+    const bytes = await Promise.all(meta.map((row) => photoBlobStore.get(row.id)));
+    return meta.map((row, index) => hydrateStoredPhoto(row, bytes[index]));
   }
 }
 
