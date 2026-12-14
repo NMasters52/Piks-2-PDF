@@ -9,3 +9,6 @@ declare module 'node:path' {
 declare module 'node:url' {
   export function fileURLToPath(path: URL | string): string;
 }
+declare module 'node:buffer' {
+  export const Blob: typeof globalThis.Blob;
+}

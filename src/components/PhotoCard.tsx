@@ -5,6 +5,7 @@ type PhotoCardProps = {
   photo: WalkPhoto;
   displayNumber: number;
   onNoteChange: (photoId: string, note: string) => void;
+  onNoteBlur?: (photoId: string) => void;
   onRemove: (photoId: string) => void;
   disabled?: boolean;
   removing?: boolean;
@@ -14,6 +15,7 @@ export function PhotoCard({
   photo,
   displayNumber,
   onNoteChange,
+  onNoteBlur,
   onRemove,
   disabled,
   removing,
@@ -59,6 +61,7 @@ export function PhotoCard({
               setNote(next);
               onNoteChange(photo.id, next);
             }}
+            onBlur={() => onNoteBlur?.(photo.id)}
             className="mt-1 w-full border border-foreground px-2 py-1 text-base focus:outline focus:outline-2 focus:outline-offset-1 focus:outline-foreground disabled:opacity-50"
           />
           <p className="mt-1 text-right text-xs text-muted" aria-live="polite">

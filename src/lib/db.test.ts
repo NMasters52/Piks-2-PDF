@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Blob as NodeBlob } from 'node:buffer';
 import { openDB } from 'idb';
 import { MAX_PHOTOS } from '../types/walk';
 import type { SaveState } from '../types/walk';
@@ -628,5 +629,496 @@ describe('failure latching and pause (review fixes)', () => {
     expect(await store.countPhotos()).toBe(3);
     expect(states[states.length - 1]).toBe('saved');
     void walkStore;
+  });
+});
+
+describe('v4 photoBlobs separation, coalescing, GC, and migration (issue #3)', () => {
+  beforeEach(async () => {
+    resetDbTestHooks();
+    resetWriterLockForTests();
+    await resetDatabase();
+  });
+
+  afterEach(() => {
+    resetDbTestHooks();
+    resetWriterLockForTests();
+  });
+
+  it('stores metadata without Blob in photos and raw ArrayBuffer bytes in photoBlobs, recentExports, and exportEdit', async () => {
+    const { store, walk } = await setupWalk('LOT-V4');
+    const photoBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+    const photo = await store.appendPhoto(
+      makePhotoInput({ id: 'p-v4', blob: new Blob([photoBytes], { type: 'image/jpeg' }), note: 'initial' }),
+    );
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 5, 6]);
+    await store.saveRecentExport({
+      walk,
+      photos: [photo],
+      filename: 'LOT-V4.pdf',
+      pdf: new Blob([pdfBytes], { type: 'application/pdf' }),
+    });
+    await store.beginExportEdit(walk.id, { scrollY: 40 });
+
+    const rawDb = await openDB(DB_NAME, 4);
+    try {
+      const rawPhotos = await rawDb.getAll('photos');
+      expect(rawPhotos.length).toBeGreaterThanOrEqual(2);
+      for (const row of rawPhotos) {
+        expect('blob' in row).toBe(false);
+        const storedBytes = await rawDb.get('photoBlobs', row.id);
+        expect(Object.prototype.toString.call(storedBytes)).toBe('[object ArrayBuffer]');
+        expect(Array.from(new Uint8Array(storedBytes as ArrayBuffer))).toEqual(Array.from(photoBytes));
+      }
+
+      const rawExport = await rawDb.get('recentExports', walk.id);
+      expect(rawExport).toBeDefined();
+      expect('pdf' in rawExport).toBe(false);
+      expect(Object.prototype.toString.call(rawExport.pdfBytes)).toBe('[object ArrayBuffer]');
+      expect(Array.from(new Uint8Array(rawExport.pdfBytes))).toEqual(Array.from(pdfBytes));
+      expect('blob' in rawExport.photos[0]).toBe(false);
+      expect(Object.prototype.toString.call(rawExport.photos[0].bytes)).toBe('[object ArrayBuffer]');
+
+      const rawEdit = await rawDb.get('exportEdit', 'current');
+      expect(rawEdit).toBeDefined();
+      expect('pdf' in rawEdit.previous).toBe(false);
+      expect(Object.prototype.toString.call(rawEdit.previous.pdfBytes)).toBe('[object ArrayBuffer]');
+      expect(Array.from(new Uint8Array(rawEdit.previous.pdfBytes))).toEqual(Array.from(pdfBytes));
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  it('does not rewrite photoBlobs during updateNote or removePhoto, and only updates reordered photo metadata', async () => {
+    const { store } = await setupWalk('LOT-IMMUTABLE');
+    for (let i = 0; i < 4; i += 1) {
+      await store.appendPhoto(
+        makePhotoInput({
+          id: `p${i}`,
+          blob: new Blob([new Uint8Array([10 + i, 20 + i])], { type: 'image/jpeg' }),
+          note: `n${i}`,
+        }),
+      );
+    }
+
+    const photoPutKeys: string[] = [];
+    const blobPutKeys: string[] = [];
+    const origPut = IDBObjectStore.prototype.put;
+    const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key?: IDBValidKey,
+    ) {
+      if (this.name === 'photos') {
+        photoPutKeys.push((value as { id: string }).id);
+      } else if (this.name === 'photoBlobs') {
+        blobPutKeys.push(String(key));
+      }
+      return origPut.call(this, value, key);
+    });
+
+    try {
+      await store.updateNote('p1', 'edited note');
+      expect(photoPutKeys).toEqual(['p1']);
+      expect(blobPutKeys).toEqual([]);
+
+      photoPutKeys.length = 0;
+      blobPutKeys.length = 0;
+
+      // Removing p1 (order 1) leaves p0 (order 0) unchanged and only updates p2 and p3.
+      const remaining = await store.removePhoto('p1');
+      expect(remaining.map((p) => p.id)).toEqual(['p0', 'p2', 'p3']);
+      expect(remaining.map((p) => p.order)).toEqual([0, 1, 2]);
+      expect(photoPutKeys).toEqual(['p2', 'p3']);
+      expect(blobPutKeys).toEqual([]);
+    } finally {
+      putSpy.mockRestore();
+    }
+  });
+
+  it('coalesces superseded queued updateNote calls for the same photo without crossing structural ops', async () => {
+    const { store } = await setupWalk();
+    await store.appendPhoto(makePhotoInput({ id: 'a' }));
+    await store.appendPhoto(makePhotoInput({ id: 'b' }));
+
+    const gate = deferred<void>();
+    let noteTxns = 0;
+    setDbTestHooks({
+      beforeQueuedTransaction: async (op) => {
+        if (op === 'updateNote') {
+          noteTxns += 1;
+          if (noteTxns === 1) await gate.promise;
+        }
+      },
+    });
+
+    const first = store.updateNote('a', '1');
+    await Promise.resolve();
+    const second = store.updateNote('a', '12');
+    const otherPhoto = store.updateNote('b', 'note-b');
+    const third = store.updateNote('a', '123');
+    const fourth = store.updateNote('a', '1234');
+
+    gate.resolve();
+    await Promise.all([first, second, otherPhoto, third, fourth]);
+
+    // 1st ran immediately ('1'), 2nd/3rd/4th coalesced into one ('1234'), plus one for 'b'.
+    expect(noteTxns).toBe(3);
+
+    const hydrated = await createWalkStore().hydrate();
+    expect(hydrated.status).toBe('ok');
+    if (hydrated.status === 'ok') {
+      expect(hydrated.photos.find((p) => p.id === 'a')?.note).toBe('1234');
+      expect(hydrated.photos.find((p) => p.id === 'b')?.note).toBe('note-b');
+    }
+  });
+
+  it('cleans up photoBlobs without orphans across removePhoto, clearWalk, switchWalk, finishExportEdit, and discardExportEdit', async () => {
+    const readBlobKeys = async () => {
+      const db = await openDB(DB_NAME, 4);
+      try {
+        return (await db.getAllKeys('photoBlobs')).map(String).sort();
+      } finally {
+        db.close();
+      }
+    };
+
+    const { store, walk } = await setupWalk('W1');
+    const p1 = await store.appendPhoto(makePhotoInput({ id: 'p1' }));
+    const p2 = await store.appendPhoto(makePhotoInput({ id: 'p2' }));
+    expect(await readBlobKeys()).toEqual(['p1', 'p2']);
+
+    // removePhoto deletes only the removed photo's blob.
+    await store.removePhoto('p1');
+    expect(await readBlobKeys()).toEqual(['p2']);
+
+    // Save recent export & edit it: editing creates temporary photoBlobs,
+    // finishExportEdit removes temporary photoBlobs and keeps suspended walk's photoBlobs.
+    const pdf = new Blob(['pdf'], { type: 'application/pdf' });
+    await store.saveRecentExport({ walk, photos: [p2], filename: 'w1.pdf', pdf });
+    const editOpened = await store.beginExportEdit(walk.id, { scrollY: 0 });
+    expect(editOpened.status).toBe('ok');
+    if (editOpened.status !== 'ok') throw new Error('expected edit session');
+    expect((await readBlobKeys()).length).toBe(2);
+    await store.finishExportEdit({ filename: 'w1-edited.pdf', pdf });
+    expect(await readBlobKeys()).toEqual(['p2']);
+
+    // discardExportEdit also removes temporary photoBlobs.
+    await store.beginExportEdit(walk.id, { scrollY: 0 });
+    expect((await readBlobKeys()).length).toBe(2);
+    await store.discardExportEdit();
+    expect(await readBlobKeys()).toEqual(['p2']);
+
+    // Park W1, fill all 3 draft slots, then replace W1's draft -> p2 blob is deleted.
+    await store.switchWalk({ current: 'park' });
+    expect(await readBlobKeys()).toEqual(['p2']);
+
+    await store.createWalk('W2');
+    await store.appendPhoto(makePhotoInput({ id: 'p3' }));
+    await store.switchWalk({ current: 'park' });
+
+    await store.createWalk('W3');
+    await store.appendPhoto(makePhotoInput({ id: 'p4' }));
+    await store.switchWalk({ current: 'park' });
+
+    await store.createWalk('W4');
+    await store.appendPhoto(makePhotoInput({ id: 'p5' }));
+    await store.switchWalk({ current: 'park', replaceDraftId: walk.id });
+    expect(await readBlobKeys()).toEqual(['p3', 'p4', 'p5']);
+
+    // Reopen W2 and discard it -> p3 blob is deleted.
+    const drafts = await store.listDrafts();
+    const w2 = drafts.find((d) => d.jobId === 'W2')!;
+    await store.switchWalk({ current: 'none', draftId: w2.id });
+    await store.switchWalk({ current: 'discard' });
+    expect(await readBlobKeys()).toEqual(['p4', 'p5']);
+
+    // Reopen W3 and clearWalk -> p4 blob is deleted, leaving only W4's p5.
+    const w3 = drafts.find((d) => d.jobId === 'W3')!;
+    await store.switchWalk({ current: 'none', draftId: w3.id });
+    await store.clearWalk();
+    expect(await readBlobKeys()).toEqual(['p5']);
+
+    // Recent exports still retain their own snapshot even after active walk deletion.
+    const exports = await store.listRecentExports();
+    expect(exports).toHaveLength(1);
+    expect(exports[0]!.photos).toHaveLength(1);
+    expect(exports[0]!.photos[0]!.blob.size).toBeGreaterThan(0);
+    void p1;
+  });
+
+  it('non-destructively migrates a real v3 database (active walk, draft, recent exports, exportEdit) to v4 without data loss', async () => {
+    const activeImgBytes = new Uint8Array([1, 2, 3, 4, 5]);
+    const draftImgBytes = new Uint8Array([6, 7, 8, 9]);
+    const exportImgBytes = new Uint8Array([10, 11, 12]);
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+
+    // Seed a real v3 database using structured-cloneable Node Blobs.
+    const v3 = await openDB(DB_NAME, 3, {
+      upgrade(db) {
+        db.createObjectStore('walks', { keyPath: 'id' });
+        const photos = db.createObjectStore('photos', { keyPath: 'id' });
+        photos.createIndex('byWalkId', 'walkId');
+        db.createObjectStore('drafts', { keyPath: 'id' });
+        db.createObjectStore('recentExports', { keyPath: 'walk.id' });
+        db.createObjectStore('exportEdit');
+      },
+    });
+    const now = Date.now();
+    const activeWalk = { id: 'w-active', jobId: 'ACTIVE-3', createdAt: now, updatedAt: now, status: 'active' };
+    const draftWalk = { id: 'w-draft', jobId: 'DRAFT-3', createdAt: now - 1000, updatedAt: now - 1000, status: 'active' };
+    const exportWalk = { id: 'w-export', jobId: 'EXP-3', createdAt: now - 2000, updatedAt: now - 2000, status: 'active' };
+
+    await v3.put('walks', activeWalk);
+    await v3.put('photos', {
+      id: 'p-active',
+      walkId: activeWalk.id,
+      blob: new NodeBlob([activeImgBytes], { type: 'image/jpeg' }),
+      mimeType: 'image/jpeg',
+      width: 100,
+      height: 100,
+      note: 'Active note',
+      createdAt: now,
+      order: 0,
+    });
+    await v3.put('drafts', draftWalk);
+    await v3.put('photos', {
+      id: 'p-draft',
+      walkId: draftWalk.id,
+      blob: new NodeBlob([draftImgBytes], { type: 'image/jpeg' }),
+      mimeType: 'image/jpeg',
+      width: 100,
+      height: 100,
+      note: 'Draft note',
+      createdAt: now,
+      order: 0,
+    });
+    await v3.put('recentExports', {
+      filename: 'EXP-3.pdf',
+      pdf: new NodeBlob([pdfBytes], { type: 'application/pdf' }),
+      walk: exportWalk,
+      photos: [
+        {
+          id: 'p-exp',
+          walkId: exportWalk.id,
+          blob: new NodeBlob([exportImgBytes], { type: 'image/jpeg' }),
+          mimeType: 'image/jpeg',
+          width: 100,
+          height: 100,
+          note: 'Exported note',
+          createdAt: now,
+          order: 0,
+        },
+      ],
+      exportedAt: now,
+    });
+    await v3.put(
+      'exportEdit',
+      {
+        sourceId: exportWalk.id,
+        scrollY: 120,
+        previous: {
+          filename: 'EXP-3.pdf',
+          pdf: new NodeBlob([pdfBytes], { type: 'application/pdf' }),
+        },
+      },
+      'current',
+    );
+    v3.close();
+
+    const store = createWalkStore();
+    const hydrated = await store.hydrate();
+    expect(hydrated.status).toBe('ok');
+    if (hydrated.status !== 'ok') throw new Error('expected hydrated walk');
+    expect(hydrated.walk).toEqual(activeWalk);
+    expect(hydrated.photos).toHaveLength(1);
+    expect(hydrated.photos[0]!.note).toBe('Active note');
+    expect(Array.from(new Uint8Array(await hydrated.photos[0]!.blob.arrayBuffer()))).toEqual(
+      Array.from(activeImgBytes),
+    );
+
+    // Verify all legacy stores were migrated to ArrayBuffer with no Blob fields left.
+    const rawDb = await openDB(DB_NAME, 4);
+    try {
+      const rawPhotos = await rawDb.getAll('photos');
+      expect(rawPhotos).toHaveLength(2);
+      for (const row of rawPhotos) {
+        expect('blob' in row).toBe(false);
+        expect(Object.prototype.toString.call(await rawDb.get('photoBlobs', row.id))).toBe('[object ArrayBuffer]');
+      }
+      const rawExport = await rawDb.get('recentExports', exportWalk.id);
+      expect('pdf' in rawExport).toBe(false);
+      expect(Object.prototype.toString.call(rawExport.pdfBytes)).toBe('[object ArrayBuffer]');
+      expect('blob' in rawExport.photos[0]).toBe(false);
+      expect(Object.prototype.toString.call(rawExport.photos[0].bytes)).toBe('[object ArrayBuffer]');
+
+      const rawEdit = await rawDb.get('exportEdit', 'current');
+      expect('pdf' in rawEdit.previous).toBe(false);
+      expect(Object.prototype.toString.call(rawEdit.previous.pdfBytes)).toBe('[object ArrayBuffer]');
+    } finally {
+      rawDb.close();
+    }
+
+    // Verify edits, exportEdit read, recent exports read, and draft reopening all work.
+    await store.updateNote('p-active', 'Updated after v4');
+    const edit = await store.getExportEdit();
+    expect(edit?.previous.filename).toBe('EXP-3.pdf');
+    expect(Array.from(new Uint8Array(await edit!.previous.pdf.arrayBuffer()))).toEqual(
+      Array.from(pdfBytes),
+    );
+
+    const recent = await store.listRecentExports();
+    expect(recent).toHaveLength(1);
+    expect(Array.from(new Uint8Array(await recent[0]!.photos[0]!.blob.arrayBuffer()))).toEqual(
+      Array.from(exportImgBytes),
+    );
+
+    const reopened = await store.switchWalk({ current: 'discard', draftId: draftWalk.id });
+    expect(reopened.status).toBe('ok');
+    if (reopened.status !== 'ok') throw new Error('expected reopened draft');
+    expect(reopened.photos[0]!.note).toBe('Draft note');
+    expect(Array.from(new Uint8Array(await reopened.photos[0]!.blob.arrayBuffer()))).toEqual(
+      Array.from(draftImgBytes),
+    );
+  });
+
+  it('reproduces the 6-photo delete/edit/delete/edit sequence without losing image bytes or note integrity', async () => {
+    const { store } = await setupWalk('REPRO-6');
+    const originalBytes = new Map<string, number[]>();
+    for (let i = 0; i < 6; i += 1) {
+      const id = `photo-${i}`;
+      const bytes = [0xff, 0xd8, i, i + 1, i + 2, 0xff, 0xd9];
+      originalBytes.set(id, bytes);
+      await store.appendPhoto(
+        makePhotoInput({ id, blob: new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' }) }),
+      );
+    }
+
+    // Delete Photo 1 (photo-0)
+    const afterFirstDelete = await store.removePhoto('photo-0');
+    expect(afterFirstDelete.map((p) => p.id)).toEqual(['photo-1', 'photo-2', 'photo-3', 'photo-4', 'photo-5']);
+
+    // Edit note on new Photo 1 (photo-1)
+    await store.updateNote('photo-1', 'Paint TU');
+
+    // Delete Photo 2 (photo-2)
+    const afterSecondDelete = await store.removePhoto('photo-2');
+    expect(afterSecondDelete.map((p) => p.id)).toEqual(['photo-1', 'photo-3', 'photo-4', 'photo-5']);
+    expect(afterSecondDelete.map((p) => p.order)).toEqual([0, 1, 2, 3]);
+
+    // Edit Photo 1's note again
+    await store.updateNote('photo-1', 'Paint TU!');
+
+    // Verify both in-memory returned blobs and fresh reload hydrate exact bytes and notes.
+    await resetDbConnectionForTests();
+    const reloaded = await createWalkStore().hydrate();
+    expect(reloaded.status).toBe('ok');
+    if (reloaded.status !== 'ok') throw new Error('expected reloaded walk');
+    expect(reloaded.photos.map((p) => p.id)).toEqual(['photo-1', 'photo-3', 'photo-4', 'photo-5']);
+    expect(reloaded.photos[0]!.note).toBe('Paint TU!');
+    for (const photo of reloaded.photos) {
+      const bytes = Array.from(new Uint8Array(await photo.blob.arrayBuffer()));
+      expect(bytes).toEqual(originalBytes.get(photo.id));
+    }
+  });
+
+  it('tolerates an unreadable legacy v3 Blob during migration without bricking hydration or mutations (review F1)', async () => {
+    const goodBytes = new Uint8Array([1, 2, 3, 4]);
+    const badBytes = new Uint8Array([9, 9, 9]);
+
+    const v3 = await openDB(DB_NAME, 3, {
+      upgrade(db) {
+        db.createObjectStore('walks', { keyPath: 'id' });
+        const photos = db.createObjectStore('photos', { keyPath: 'id' });
+        photos.createIndex('byWalkId', 'walkId');
+        db.createObjectStore('drafts', { keyPath: 'id' });
+        db.createObjectStore('recentExports', { keyPath: 'walk.id' });
+        db.createObjectStore('exportEdit');
+      },
+    });
+    const now = Date.now();
+    await v3.put('walks', { id: 'w-legacy', jobId: 'J-BAD', createdAt: now, updatedAt: now, status: 'active' });
+    await v3.put('photos', {
+      id: 'p-bad',
+      walkId: 'w-legacy',
+      blob: new NodeBlob([badBytes], { type: 'image/jpeg' }),
+      mimeType: 'image/jpeg',
+      width: 10,
+      height: 10,
+      note: 'corrupt',
+      createdAt: now,
+      order: 0,
+    });
+    await v3.put('photos', {
+      id: 'p-good',
+      walkId: 'w-legacy',
+      blob: new NodeBlob([goodBytes], { type: 'image/jpeg' }),
+      mimeType: 'image/jpeg',
+      width: 10,
+      height: 10,
+      note: 'healthy',
+      createdAt: now,
+      order: 1,
+    });
+    v3.close();
+
+    // Simulate a WebKit-invalidated Blob whose arrayBuffer() rejects for the 3-byte bad blob.
+    const origArrayBuffer = NodeBlob.prototype.arrayBuffer;
+    const abSpy = vi.spyOn(NodeBlob.prototype, 'arrayBuffer').mockImplementation(function (this: Blob) {
+      if (this.size === badBytes.byteLength) {
+        return Promise.reject(new DOMException('The object can not be found here.', 'NotFoundError'));
+      }
+      return origArrayBuffer.call(this);
+    });
+
+    try {
+      const store = createWalkStore();
+      const hydrated = await store.hydrate();
+      expect(hydrated.status).toBe('ok');
+      if (hydrated.status !== 'ok') throw new Error('expected walk');
+      expect(hydrated.photos.map((p) => p.id)).toEqual(['p-bad', 'p-good']);
+
+      // Healthy photo migrated; bad photo stayed legacy without blocking mutations.
+      const rawDb = await openDB(DB_NAME, 4);
+      try {
+        expect('blob' in (await rawDb.get('photos', 'p-good'))).toBe(false);
+        expect(await rawDb.get('photoBlobs', 'p-good')).toBeDefined();
+        expect('blob' in (await rawDb.get('photos', 'p-bad'))).toBe(true);
+        expect(await rawDb.get('photoBlobs', 'p-bad')).toBeUndefined();
+      } finally {
+        rawDb.close();
+      }
+
+      // User can still edit healthy photo and delete the broken legacy photo.
+      await store.updateNote('p-good', 'still works');
+      const remaining = await store.removePhoto('p-bad');
+      expect(remaining.map((p) => p.id)).toEqual(['p-good']);
+      expect(remaining[0]!.note).toBe('still works');
+      expect(Array.from(new Uint8Array(await remaining[0]!.blob.arrayBuffer()))).toEqual(Array.from(goodBytes));
+    } finally {
+      abSpy.mockRestore();
+    }
+  });
+
+  it('settles parked waiters when discardExportEdit abandons pending jobs (review F2)', async () => {
+    const { store, walk } = await setupWalk();
+    const photo = await store.appendPhoto(makePhotoInput({ note: 'Exported' }));
+    await store.saveRecentExport({ walk, photos: [photo], filename: 'orig.pdf', pdf: new Blob(['p'], { type: 'application/pdf' }) });
+    const opened = await store.beginExportEdit(walk.id, { scrollY: 0 });
+    if (opened.status !== 'ok') throw new Error('expected edit session');
+
+    setDbTestHooks({
+      beforeQueuedTransaction(op) {
+        if (op === 'updateNote') throw new StorageError('transaction', 'injected');
+      },
+    });
+    await expect(store.updateNote(opened.photos[0]!.id, 'first')).rejects.toThrow('injected');
+    resetDbTestHooks();
+
+    // Queue a second autosave parked behind the blocked job.
+    const parked = store.updateNote(opened.photos[0]!.id, 'parked');
+    const discarded = store.discardExportEdit();
+
+    await expect(parked).rejects.toMatchObject({ precondition: true });
+    await expect(discarded).resolves.toMatchObject({ status: 'ok', walk: { id: walk.id } });
   });
 });
