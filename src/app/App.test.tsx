@@ -27,6 +27,16 @@ function libraryInput() {
   return screen.getByLabelText(/add photos/i);
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 describe('new walk and saved drafts', () => {
   it('keeps editing in place, parks the walk, and restores its photo and note', async () => {
     const store = createFakeWalkStore();
@@ -813,12 +823,9 @@ describe('debounced note persistence and WebKit corruption regression (issue #3)
 
         // Hold an earlier autosave (updateJobId) in flight so the queue is 'unsaved'
         // when the action starts, then fail it mid-flush so blockQueue parks the note.
-        let failJob!: () => void;
-        let jobStarted!: () => void;
-        const jobStartedPromise = new Promise<void>((r) => { jobStarted = r; });
-        const jobGate = new Promise<void>((_resolve, reject) => {
-          failJob = () => reject(new db.StorageError('transaction', 'mid-flight failure'));
-        });
+        const { promise: jobStartedPromise, resolve: jobStarted } = deferred();
+        const { promise: jobGate, reject: rejectJobGate } = deferred();
+        const failJob = () => rejectJobGate(new db.StorageError('transaction', 'mid-flight failure'));
         db.setDbTestHooks({
           beforeQueuedTransaction: async (op) => {
             if (op === 'updateJobId') {
