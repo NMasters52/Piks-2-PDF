@@ -72,7 +72,6 @@ export function WalkApp({ deps }: WalkAppProps) {
   const [photos, setPhotos] = useState<WalkPhoto[]>([]);
   const [jobIdInput, setJobIdInput] = useState('');
   const [saveState, setSaveState] = useState<SaveState>('saved');
-  const saveStateRef = useRef<SaveState>('saved');
   const [saveError, setSaveError] = useState<import('../lib/db').StorageError | undefined>();
   const [inFlightCount, setInFlightCount] = useState(0);
   const [capacityMessage, setCapacityMessage] = useState<string | null>(null);
@@ -142,14 +141,12 @@ export function WalkApp({ deps }: WalkAppProps) {
         }
         unsub = nextStore.subscribeSaveState((state, err) => {
           if (!cancelled) {
-            saveStateRef.current = state;
             setSaveState(state);
             setSaveError(err);
           }
         });
       } catch (err) {
         if (!cancelled) {
-          saveStateRef.current = 'save-failed';
           setSaveState('save-failed');
           setSaveError(
             err instanceof StorageError
@@ -406,11 +403,35 @@ export function WalkApp({ deps }: WalkAppProps) {
     }
     pendingNotesRef.current.clear();
     syncPendingNoteCount();
-    return Promise.all(
+    const allFlushed = Promise.all(
       entries.map(([photoId, entry]) =>
         commitNoteToStore(photoId, entry.note, entry.previous, entry.version),
       ),
     ).then(() => undefined);
+
+    const store = storeRef.current;
+    if (!store) return allFlushed;
+    // Stop waiting if the queue is already latched on save-failed or fails
+    // while an earlier in-flight autosave settles (blockQueue keeps retryable
+    // jobs parked until Retry save without settling their promises).
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let unsubscribe: (() => void) | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        unsubscribe?.();
+        resolve();
+      };
+      unsubscribe = store.subscribeSaveState((state) => {
+        if (state === 'save-failed') finish();
+      });
+      if (settled) {
+        unsubscribe();
+        return;
+      }
+      void allFlushed.finally(finish);
+    });
   }, [commitNoteToStore, syncPendingNoteCount]);
 
   useEffect(() => {
@@ -480,13 +501,7 @@ export function WalkApp({ deps }: WalkAppProps) {
     if (readOnly || !storeRef.current || !walk) return;
     setPauseBusy(true);
     try {
-      if (saveStateRef.current === 'save-failed') {
-        // Queue is latched on a storage failure: enqueue without awaiting so
-        // setStatus('paused') can fail fast instead of hanging until retry.
-        void flushAllPendingNotes();
-      } else {
-        await flushAllPendingNotes();
-      }
+      await flushAllPendingNotes();
       await storeRef.current.setStatus('paused');
       setWalk({ ...walk, status: 'paused' });
     } catch {
@@ -655,13 +670,7 @@ export function WalkApp({ deps }: WalkAppProps) {
           note: pendingNotesRef.current.get(p.id)?.note ?? p.note,
         }));
       if (!recovery) {
-        if (saveStateRef.current === 'save-failed') {
-          // Do not hang PDF export behind a blocked save queue; snapshotPhotos
-          // already contains the latest note text.
-          void flushAllPendingNotes();
-        } else {
-          await flushAllPendingNotes();
-        }
+        await flushAllPendingNotes();
       }
       const snapshot: ExportSnapshot = {
         jobId: jobIdInput,
